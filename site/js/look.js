@@ -9,14 +9,9 @@ const LOOK = {
 };
 // The side bands run behind the mass, so they get almost no lift, or they would show through it.
 const CUP_LIFT = 0.0025, CORD_LIFT = 0.008, BAND_LIFT = 0.0015;
-const VELVET_RISE = 0.00105, VELVET_SPREAD = 0.0045;
 // Same as TRIM_RANGE in model/booboink/bikini.py, as GLSL floats.
 const TRIM_RANGE = ["0.02", "0.04"];
 
-// Skin detail from 3D noise on the rest position, so it needs no image files and sticks to the skin as it moves.
-// The noise is a small repeating texture, where computing it per pixel made phones lag. It is a flat texture
-// read as a stack of layers, not a 3D one: an iPad showed a 3D texture with mipmaps as static and then lost its
-// graphics altogether.
 const NOISE_SIZE = 256, NOISE_SHIFT = "37.0, 17.0";
 function noiseTexture() {
   const data = new Uint8Array(NOISE_SIZE ** 2 * 4);
@@ -38,14 +33,11 @@ export function noiseMap() {
   return noise ??= noiseTexture();
 }
 
-// Shared by every material: the noise lookup, and a bump from a height in metres that does not depend on resolution.
 const DETAIL = `
 varying vec3 vRest;
 varying vec2 vCloth;
 varying vec3 vTrim;
 uniform sampler2D uNoise;
-// Each layer in depth is the same picture moved sideways by NOISE_SHIFT, and two layers are blended. textureGrad,
-// because the jump from one layer to the next would otherwise pick the smallest mipmap along the seam.
 vec4 lattice(vec3 p) {
   float layer = floor(p.z);
   vec2 here = (p.xy + layer * vec2(${NOISE_SHIFT})) / ${NOISE_SIZE}.0, next = vec2(${NOISE_SHIFT}) / ${NOISE_SIZE}.0;
@@ -65,7 +57,7 @@ vec3 bumped(vec3 n, float height, float strength) {
   vec3 slope = dFdx(height) / length(px) * r1 + dFdy(height) / length(py) * r2;
   return normalize(abs(det) * n - sign(det) * strength * slope);
 }`;
-// Blend the stitches and ribs into the base cloth before the spacing falls below a pixel.
+
 const CUP_COLOR = `
 float edge = vTrim.r * ${TRIM_RANGE[0]}, low = vTrim.g * ${TRIM_RANGE[1]};
 vec2 uv = vec2(vCloth.x, 1.0 - vCloth.y);
@@ -84,6 +76,7 @@ diffuseColor.rgb += vec3(0.16, 0.018, 0.024) * thread;
 float groove = 1.0 - smoothstep(0.00015, 0.00085, abs(edge - 0.0053));
 float clothHeight = 0.000028 * fibre.g - 0.000105 * groove;
 float strength = 1.0 - smoothstep(0.0006, 0.0018, aa);`;
+
 const VELVET = `
 vec2 pile = texture2D(uNoise, uv * vec2(2.8, 1.3)).rg - 0.5;
 float nap = lattice(vRest * 115.0 + pile.g * 0.18).b - 0.5;
@@ -95,15 +88,15 @@ float shade = 1.0 - 0.48 * binding * smoothstep(edge, edge + 0.006, low);
 diffuseColor.rgb *= (0.59 + 0.65 * stroke + 0.17 * nap + 0.17 * grain) * shade;
 diffuseColor.rgb += vec3(0.33, 0.007, 0.025) * pow(grazing, 1.85) * (1.0 + 0.27 * nap + 0.29 * grain);
 clothHeight += 0.000018 * grain;
-vec2 offset = uv / ${VELVET_SPREAD};
-clothHeight += ${VELVET_RISE} * exp(-dot(offset, offset));
 `;
+
 const CORD_COLOR = `
 float braid = dot(vRest, vec3(3200.0, 3600.0, 1900.0)) + vCloth.y * 12.566;
 float strength = 1.0 - smoothstep(1.6, 3.2, fwidth(braid));
 float twist = sin(braid);
 diffuseColor.rgb *= 0.89 + 0.055 * twist * strength;
 float clothHeight = 0.000032 * twist;`;
+
 const SKIN_COLOR = `
 float tone = 0.58 * lattice(vRest * 34.0).r + 0.42 * lattice(vRest.yzx * 96.0 + 5.0).g;
 float grain = 0.55 * lattice(vRest.yzx * 280.0 + 11.0).r + 0.45 * lattice(vRest.zxy * 640.0 + 23.0).g;
@@ -113,31 +106,27 @@ diffuseColor.rgb *= 1.0 - vec3(0.58, 0.75, 0.82) * freckles;
 #ifdef USE_COLOR
   diffuseColor.rgb *= pow(vec3(vColor.r), vec3(0.82, 1.13, 1.25)) / max(vColor.r, 0.001);
 #endif`;
+
 const SKIN_ROUGHNESS = "roughnessFactor += 0.15 * (grain - 0.5) + 0.06 * (tone - 0.5);";
 const SKIN_PORES = `
 vec3 pores = lattice(vRest * 1850.0).rgb - 0.5;
 normal = normalize(normal + 0.085 * pores);`;
-// Approximate light scattering in skin by softening the transition into shade more for red than blue.
+
 const SKIN_LIGHT = THREE.ShaderChunk.lights_physical_pars_fragment.replace(
   "reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor );",
   `vec3 width = vec3(0.54, 0.32, 0.26);
    vec3 falloff = max(width - abs(dot(geometryNormal, directLight.direction)), 0.0);
    vec3 soft = dotNL + 0.25 * falloff * falloff / width;
    reflectedLight.directDiffuse += directLight.color * soft * BRDF_Lambert(material.diffuseColor);`);
+
 const CLOTH_BUMP = "normal = bumped(normal, clothHeight, strength);";
 
-// The figure fades out toward the edges of the picture: the last line of every shader multiplies the colour, and
-// with it how much of the backdrop shows through, by 1 inside an ellipse falling to 0 at its rim (uFade, set by
-// the stage). It was a masked layer over the canvas once, which cost an iPad more than all the shading together.
+// Matches the original radial/elliptical edge fade into the backdrop.
 export const FADE = OFF.has("fade") ? "" :
-  "gl_FragColor *= 1.0 - smoothstep(0.50, 1.0, length((gl_FragCoord.xy - uFade.xy) / uFade.zw));";
+  "gl_FragColor *= 1.0 - smoothstep(0.36, 1.0, length((gl_FragCoord.xy - uFade.xy) / uFade.zw));";
 
-// Finishes a standard material: the edge fade, and the detail code when there is any. trim: the mesh carries cup
-// trim distances in its colour attribute. lift: metres the surface is drawn closer in depth only, so skin that
-// bulges up around cloth cannot cover it.
 function finished(material, detail) {
   const { color = "", roughness = "", normal = "", trim = false, lift = 0 } = detail ?? {};
-  // three.js shares one compiled program between materials whose onBeforeCompile source is the same text.
   material.customProgramCacheKey = () => (detail ? color + lift : "plain");
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uFade = fade;
@@ -165,21 +154,18 @@ function finished(material, detail) {
   return material;
 }
 
-// The material before it is finished: without its sheen layer under ?off=sheen.
 function base(look, more) {
   if (!OFF.has("sheen")) return new THREE.MeshPhysicalMaterial({ ...look, ...more });
   const { sheen, sheenColor, sheenRoughness, ...rest } = look;
   return new THREE.MeshStandardMaterial({ ...rest, ...more });
 }
 
-// Keep the exported fabric name in Studio so the other looks can use the same depth offsets.
 export function surface(mesh) {
   if (mesh.material.name !== "fabric") return { fabric: false, cup: false, lift: 0 };
   const cup = Boolean(mesh.geometry.attributes.color);
   return { fabric: true, cup, lift: cup ? CUP_LIFT : mesh.name === "bands" ? BAND_LIFT : CORD_LIFT };
 }
 
-// Under ?off=shader every mesh gets its material with no detail code and no noise texture.
 export function materialFor(mesh) {
   const { fabric, cup, lift } = surface(mesh);
   const attributes = mesh.geometry.attributes, plain = OFF.has("shader");
@@ -189,7 +175,6 @@ export function materialFor(mesh) {
   }
   const cloth = CHRISTMAS ? CUP_COLOR + VELVET : CUP_COLOR;
   const detail = { color: cup ? cloth : CORD_COLOR, normal: CLOTH_BUMP, trim: cup, lift };
-  // A cup is one face with a rim, not a closed shape: it has to cast its shadow from both sides.
   const outfit = CHRISTMAS ? LOOK.velvet : LOOK.fabric;
   return finished(base(outfit, cup ? { shadowSide: THREE.DoubleSide } : {}), plain ? null : detail);
 }
